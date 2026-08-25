@@ -20,12 +20,15 @@
 "   * MENU -- a tool with several actions gets a prefix, and its most-used action
 "     is that letter DOUBLED (a leaf-like two-key press for the common case):
 "       \g  git      \gg changes   \gs staged   \gp stage-hunks (git add -p)
+"                     \gb blame     \gB the line's commit
 "       \l  lists     \ll switch    \lg goto   \lc current   \lh hide   \lp preview
 "       \h  highlight \hh refresh   \ht toggle   \hm mark word   \hc clear marks
 "                     \ho column-limit marks (lvi-hl-col)
 "       \y  yankring  \yy pick      \yp older  \yn newer
 "       \i  invis     \ii toggle    \ip page (exact bytes in less)
-"       \d  diff      \dp put       \do obtain          (installed by lvi-diff)
+"       \n  numbers   \nn absolute  \nr relative        (the left margin)
+"       \x  execute   \xx run again  \xp pick pane  \xw watch  \xq unwatch
+"       \d  diff      \dr registers \dp put    \do obtain   (\dp/\do installed by lvi-diff)
 "
 " Motions/operators that mirror a vim key stay OFF the leader and on that key: /
 " and * (search), n/N (step the focused list), the ]x/[x pairs (step list x),
@@ -75,7 +78,7 @@ map \ht :bg lvi-highlight toggle<CR>        " :syntax off / on
 " keys. Patterns are EREs (-F takes one literally, --word is grep -w, -i folds
 " case), and each gets its own color, match1..match6.
 map \hm :bg lvi-match add --word -F "$LVI_CWORD"<CR>  " mark the word under the cursor
-map \hp :silent !lvi-match<CR>              " ...or prompt for a pattern
+map \hp :prompt match/ bg lvi-match -- "$LVI_INPUT"<CR>  " ...or a typed pattern
 map \hd :bg lvi-match del<CR>               " drop the newest mark
 map \hc :bg lvi-match clear<CR>             " drop them all
 map \hl :!lvi-match list<CR>                " what is marked
@@ -84,7 +87,7 @@ map \hl :!lvi-match list<CR>                " what is marked
 " here loses. To pick the colors here instead, blank LVI_MATCH_STYLES so it
 " pushes none. `:bg` takes a shell line, so the maps that add carry it:
 "   map \hm :bg LVI_MATCH_STYLES= lvi-match add --word -F "$LVI_CWORD"<CR>
-"   map \hp :silent !LVI_MATCH_STYLES= lvi-match<CR>
+"   map \hp :prompt match/ bg LVI_MATCH_STYLES= lvi-match -- "$LVI_INPUT"<CR>
 "   hi match1 bg=yellow fg=black pri=12
 "   hi match2 bg=cyan   fg=black pri=12
 
@@ -109,11 +112,14 @@ hi Error   fg=red bold
 "   ]x / [x     step a PINNED list x without changing focus (]e lint, ]s spell,
 "               ]c git -- see each section below; the letter is the list's initial)
 "   \l...       manage lists (switch focus, jump within, re-center, hide, preview)
-" / prompts and \lg/\ll run pickers, so they need the terminal (:silent !). The
-" rest touch no tty, so they use :bg -- a detached spawn with NO terminal
-" handover, which avoids the alt-screen flash that :! causes when you hold down n/N.
-map / :silent !lvi-search<CR>                 " prompt for a pattern, then focus it
-map ? :silent !lvi-search -b<CR>              " ...searching backward from the cursor
+" \lg/\ll run pickers, so they need the terminal (:silent !). Nothing else here
+" touches the tty, so it uses :bg -- a detached spawn with NO terminal handover,
+" which avoids the alt-screen flash that :! causes when you hold down n/N. / and
+" ? need a pattern rather than a terminal: :prompt reads the line with lvi's own
+" line editor (Esc cancels, Backspace erases a whole character) and hands it over
+" in $LVI_INPUT, which leaves the search a :bg spawn like the rest.
+map / :prompt / bg lvi-search -i -- "$LVI_INPUT"<CR>     " pattern, then focus it
+map ? :prompt ? bg lvi-searc -ih -b -- "$LVI_INPUT"<CR>  " ...backward from the cursor
 map * :bg lvi-search --word<CR>               " search the word under the cursor
 map # :bg lvi-search --word -b<CR>            " ...backward
 map n :bg lvi-list next<CR>                   " step the focused list...
@@ -164,13 +170,14 @@ motion * lvi-search --motion --word     " d* -- the word under the cursor
 motion # lvi-search --motion --word -b
 " On this side the search wraps and re-matches the live buffer, so the three list
 " deviations noted above do not apply to `d/`.
-" `n`/`N` are left to the list on purpose: bare `n` steps whichever list is
-" FOCUSED (lint, spell, git hunks), so a `dn` meaning "the next search match"
-" would not mirror it. To delete back to somewhere you reached by stepping a
-" list, use the previous-context mark -- `d` then two backticks -- since every
-" list step is jump-class. Add this if you want `dn` anyway:
-motion n lvi-search --motion --last
+motion n lvi-search --motion --last     " dn -- the next match of the last pattern
 motion N lvi-search --motion --last -b
+" `dn` repeats the last SEARCH pattern, while bare `n` steps whichever list is
+" focused, so the two go to different places when that list is lint or spell or
+" git hunks. There is no useful `dn` in that case anyway: deleting to the next
+" lint finding is not an operation. To delete back to somewhere you reached by
+" stepping a list, use the previous-context mark instead -- `d` then two
+" backticks. Every list step is jump-class, so the mark is already where you left.
 
 " }}}
 " ---- insert-mode completion -------------------------------------------- {{{
@@ -237,16 +244,68 @@ map \f :silent !lvi-open<CR>
 " ask for :ls over the socket. \b = buffers (the switch leaf).
 map \b :silent !lvi-buf<CR>
 
+" lvi-cmd is that picker turned on the config itself: every binding in this file
+" and every lvi-* tool on your PATH, in one list. It is the answer to the map you
+" set up two months ago and can no longer remember -- fuzzy-match the tool's name
+" and the bindings that run it come up beside it. Picking a binding presses it;
+" picking a tool seeds the ':' prompt so you can add a range or arguments. Under
+" fzf the preview pane shows the picked tool's whole manual. \c = command.
+map \c :silent !lvi-cmd<CR>
+
 " }}}
 " ---- tags -------------------------------------------------------------- {{{
 
-" lvi-tags lists this file's ctags tags in file order through your picker and
-" jumps to the one you choose -- a jump-to-symbol and a file outline in one key.
-" It tags the live buffer (your unsaved edits included) -- no `tags` file needed.
-" It needs the picker's tty (:silent !), which freezes lvi, so it can't read the
-" buffer back over the socket -- :wbuf snapshots it to $LVI_BUFFER first, then
-" the frozen picker reads that. (See `Shelling out` in lvi.1.scd.)
-map \t :wbuf<CR>:silent !lvi-tags<CR>
+" tags MENU (\t). Both tools need the picker's tty (:silent !), which freezes
+" lvi, so neither can read the buffer back over the socket -- :wbuf snapshots it
+" to $LVI_BUFFER first and the frozen picker reads that. (See `Shelling out` in
+" lvi.1.scd.) Keep the :wbuf on both.
+"
+" lvi-tags lists THIS FILE's ctags tags in file order and jumps to the one you
+" choose -- a jump-to-symbol and a file outline in one key. It tags the live
+" buffer, your unsaved edits included, and never reads a `tags` file.
+map \tt :wbuf<CR>:silent !lvi-tags<CR>
+
+" lvi-tagfile is the other half: vi's :tag, over the project's `tags` file,
+" found by walking up from the file you are in, then from the cwd. \tp browses
+" every tag ctags indexed; \tj jumps to the one under the cursor, which is
+" Ctrl-] for anyone without a language server (rebind <C-]> below to it if that
+" is you). A pattern address is re-found in the :wbuf snapshot when it points
+" into this buffer, so a jump inside a file you have been editing still lands
+" on the definition.
+map \tp :wbuf<CR>:silent !lvi-tagfile<CR>
+map \tj :wbuf<CR>:silent !lvi-tagfile -c<CR>
+
+" }}}
+" ---- language server (def / refs) --------------------------------------- {{{
+
+" lvi-lsp asks a language server the two questions ctags cannot answer well:
+" where is this defined (following imports and re-exports, not matching names),
+" and where is it used. Both arrive as lists, so n/N and the counter work as
+" they do everywhere else; \u aims them at `refs`, and ]u/[u are pinned keys
+" that never steal focus from search. <C-]> is vi's tag jump, left free by the
+" core (there is no tags support in it to shadow).
+"
+" The server is spawned per press and killed -- no daemon, nothing to keep in
+" sync, and about a second on a mid-size project. Non-interactive, so :bg.
+" One consequence of one-shot: `def` always works (it follows an import out of
+" this file), while `refs` only knows the modules this file reaches -- ask for
+" the uses of a symbol from the file that defines it and the answer is empty.
+map <C-]> :bg lvi-lsp def<CR>          " jump to the definition
+map \u :bg lvi-lsp refs<CR>            " list the uses (n/N steps them)
+map ]u :bg lvi-list next refs<CR>      " ...or step them with pinned keys
+map [u :bg lvi-list prev refs<CR>
+" A group with no style is invisible, so theme the two lists; pri lifts their
+" marks above syntax paint, which would otherwise own the cell.
+hi def      bg=22 pri=12
+hi def-cur  bg=28 pri=13
+hi refs     bg=22 pri=12
+hi refs-cur bg=28 pri=13
+
+" A server per language is an adapter of three lines; `deno lsp` ships as
+" lvi-lsp-deno. To try a server with no adapter yet, name it directly:
+"     export LVI_LSP_CMD='gopls serve'
+" When a server answers nothing, $LVI_LSP_DEBUG is the first thing to reach for:
+" several reply `null` rather than an error when an option they need is missing.
 
 " }}}
 " ---- git changes ------------------------------------------------------- {{{
@@ -258,25 +317,72 @@ map \t :wbuf<CR>:silent !lvi-tags<CR>
 " in two -- what is still to stage, and what is already staged -- which are the
 " questions you have mid-commit. \gr widens to the whole repo, which is what you
 " get by default when you run it from a shell instead.
-map \gg :bg lvi-gitchanges<CR>                 " everything uncommitted + focus
-map \gu :bg lvi-gitchanges --unstaged<CR>      " ...only what is NOT staged yet
-map \gs :bg lvi-gitchanges --staged<CR>        " ...only what IS staged
-map \gr :bg lvi-gitchanges --repo<CR>          " ...the whole repo, not this file
+on write lvi-gitchanges                        " keep the margin current, hands off
+map \gg :bg lvi-gitchanges --focus --jump<CR>              " walk what is uncommitted
+map \gu :bg lvi-gitchanges --focus --jump --unstaged<CR>   " ...only what is NOT staged
+map \gs :bg lvi-gitchanges --focus --jump --staged<CR>     " ...only what IS staged
+map \gr :bg lvi-gitchanges --focus --jump --repo<CR>       " ...the whole repo, not this file
+" --focus aims n/N at the hunks; --jump moves the cursor onto one. Bare (the hook
+" above) puts the entries, paints and counts. `on write`, not `on change`: the
+" diff is read off disk.
 " Or give the list its own step keys so it never steals focus from search:
 map ]c :bg lvi-list next gitchanges<CR>
 map [c :bg lvi-list prev gitchanges<CR>
-" A group with no style is invisible; lvi-search styles `search` itself, but you
-" can theme any list's group (and its -cur current-entry group), e.g.:
-hi gitchanges bg=22 pri=10  " pri lifts the mark above syntax (which sits at 0)
-" Each mode has its own list, so give them distinct colors and the three read
-" apart at a glance:
-hi gitunstaged bg=94 pri=10
-hi gitstaged   bg=28 pri=10
+" Hunks mark the margin: +/-/~ per line, a change bar down each hunk. The margin
+" section names the `gitchanges` column that draws it (add gitunstaged/gitstaged
+" if you want \gu and \gs marked too).
+hi GitAdd    fg=green                          " added lines
+hi GitChange fg=yellow                         " lines that replaced something
+hi GitDel    fg=red                            " where lines were removed
+hi gitchanges-cur fg=black bg=green            " the hunk you are standing in
+" Those group names are lvi-diff's too, so one theme serves both git tools.
 "
-" Staging hunks (git add -p, side-by-side) is lvi-stagediff -- it stands on
-" lvi-diff and is launched, not a rc default; run it by hand or from a key. It
-" opens its panes in a tmux split and never wants the terminal, so :bg:
-map \gp :bg lvi-stagediff<CR>               " "git add -p" the current file
+" Staging hunks (git add -p, side-by-side) is lvi-stagediff, which stands on
+" lvi-diff. It opens its panes in a tmux split and never wants the terminal
+" itself, so :bg:
+map \gp :bg lvi-stagediff<CR>                  " "git add -p" the current file
+"
+" Blame is a lookup you read and leave, so it gets the terminal and a pager, not
+" a tool. :wbuf plus --contents blames the live buffer, unsaved edits and all, so
+" $LVI_LINE lands on the right row (an unsaved line reads `00000000 External
+" file`). The cd lets it work when lvi was started outside the repo. Jumping to a
+" line is pager-specific: `+Ng` is less's (-j.5 centers it). \gB shows the commit
+" that last touched the cursor's line; on an unsaved line there is none, and git
+" says so.
+map \gb :wbuf<CR>:!cd "$(dirname -- "$LVI_FILE")" && git blame --contents "$LVI_BUFFER" -- "${LVI_FILE##*/}" | less -j.5 +"$LVI_LINE"g<CR>
+map \gB :wbuf<CR>:!cd "$(dirname -- "$LVI_FILE")" && git show $(git blame --porcelain --contents "$LVI_BUFFER" -L "$LVI_LINE,+1" -- "${LVI_FILE##*/}" | sed 1q | cut -d' ' -f1)<CR>
+
+" }}}
+" ---- the left margin --------------------------------------------------- {{{
+
+" `set gutter=` names the margin's columns in order, innermost (next to the
+" text) last; empty, the default, means no margin at all. Two names are the
+" editor's own -- `number` and `relativenumber` -- and every other name is a
+" one-cell column that a tool marks lines in. Nothing validates a name: a column
+" no producer ever writes to just draws blank, so listing one costs a column of
+" width and nothing else.
+"
+" A column is named after the LIST that fills it -- `gitchanges`, not `git` (and
+" `gitunstaged`/`gitstaged` for \gu and \gs). A column no rc line names draws
+" nothing, whatever is pushed to it. Its glyphs are the producer's, per line
+" (lvi-lint sends E and W; lvi-gitchanges sends + - and ~), each naming the `hi`
+" group that themes it.
+"
+" vi's own `number` option is defined onto this same list rather than kept as a
+" second piece of state: `set number` appends the column, `set nonumber` removes
+" it, and `set rnu` swaps the spelling in place. So the \nn and \nr maps below
+" toggle the very column named here, and the two can never disagree.
+set gutter=gitchanges,lint,relativenumber       " the columns the sections below theme
+" set gutter=gitunstaged,gitstaged,gitchanges,lint,number   " ...the full spread
+
+hi LineNr       fg=240                 " the numbers (un-themed = plain)
+hi CursorLineNr fg=yellow bold         " ...and the line you are on
+map \nn :set number!<CR>               " numbers off/on -- off to copy with the mouse
+map \nr :set rnu!<CR>                  " relative off/on (the cursor's line stays absolute)
+
+" `lvi-list policy NAME POLICY` says how a list paints; set it once at startup and
+" the producer's own runs leave it alone. A producer that names its own policy
+" keeps it (search, spell and lsp need `extent`). See the sections below.
 
 " }}}
 " ---- linting ----------------------------------------------------------- {{{
@@ -287,13 +393,16 @@ map \gp :bg lvi-stagediff<CR>               " "git add -p" the current file
 " adapter contract, which is a dozen lines).
 " Findings step like any list, and the status counter doubles as the pass/fail
 " glance: [0/0] after a run means clean.
-on write lvi-lint                      " re-lint on every save...
-" on change lvi-lint                   " ...or as you type
-map \e :bg lvi-lint --focus<CR>        " lint now and aim n/N at the findings
+" on write lvi-lint                      " re-lint on every save...
+on change lvi-lint                   " ...or as you type
+map \e :bg lvi-lint --focus --jump<CR> " lint now, aim n/N, go to a finding
 map ]e :bg lvi-list next lint<CR>      " ...or step them with pinned keys
 map [e :bg lvi-list prev lint<CR>
-hi lint     bg=52 pri=10               " theme the marks (un-themed = invisible)
-hi lint-cur bg=124 pri=11
+" Findings mark the margin, E and W per line (most severe wins), under lvi-lint's
+" own groups; the margin section names the `lint` column that draws them.
+hi LintError fg=red bold
+hi LintWarn  fg=yellow
+hi lint-cur  fg=black bg=red           " the finding n/N is parked on
 
 " }}}
 " ---- spell check ------------------------------------------------------- {{{
@@ -498,6 +607,42 @@ map gC :set opfunc=lvi-comment<CR>g@@          " gC toggles the current line
 " map is unreachable -- gC above, or `gc@`, comments the current line instead.)
 
 " }}}
+" ---- send to a pane / run on write (lvi-send) --------------------------- {{{
+
+" lvi-send puts buffer text into another terminal pane, and re-runs a command
+" there whenever you save. tmux is the backend that ships (lvi-send-tmux); the
+" contract is three calls, so kitty or wezterm is a short script.
+"
+" The operator sits on gs, beside gc for comment, because it IS an operator and
+" the leader is for the session actions. gsip sends a paragraph, gsG to the end
+" of the file; a charwise motion is trimmed to its columns, so gsi( sends what
+" is inside the parens rather than the lines around it. gS is the current line
+" (gss can't be a map -- no timeout, same reason gcc can't; see the g@ note
+" above). The text is the LIVE buffer, so an unsaved line still runs.
+map gs :set operatorfunc=lvi-send<CR>g@
+map gS :bg lvi-send<CR>
+" A typed range needs no map at all:  :15,40bg lvi-send
+
+" With one other pane in the session, that pane IS the target and none of this
+" is needed. \xp is for when there are several.
+map \xp :silent !lvi-send target<CR>   " pick the pane (fuzzy)
+
+" \xw asks for a command and runs it in that pane on every :w -- the test suite
+" on save, with no file watcher and no daemon. \xx re-runs it right now without
+" saving; \xq stops. It arms `on write lvi-send hook` and disarms with `on!`,
+" which retracts that one hook and leaves your linter's alone.
+map \xw :silent !lvi-send watch<CR>    " arm it on :w (the usual one)
+map \xx :bg lvi-send run<CR>           " run it again, now
+map \xq :bg lvi-send unwatch<CR>       " stop
+" map \xc :silent !lvi-send watch change<CR>   " ...on every settled edit instead
+
+" Sending a multi-line block to a REPL rather than a shell? A Python prompt
+" auto-indents what you TYPE, so an indented block arrives mangled. Bracketed
+" paste tells the receiver it is a paste, not typing -- export it in the shell
+" that launches lvi (the rc runs ex commands, and lvi has no `setenv`):
+"     export LVI_SEND_PASTE=bracket
+
+" }}}
 " ---- diff (lvi-diff / lvi-stagediff) ----------------------------------- {{{
 
 " lvi-diff is launched by hand over two live views (lvi-diff WID_A WID_B) and
@@ -511,5 +656,11 @@ map gC :set opfunc=lvi-comment<CR>g@@          " gC toggles the current line
 " working pane (a g@ operator), so \dx ip / \dx } / \dx 2j move just those lines
 " onto the index pane -- like \dp/\do it is wired into the pane at launch, not an
 " rc default (it carries per-session wids the rc can't know).
+"
+" \dr is the one rc default in the menu: type two register names (`ab`) and
+" lvi-diffregs diffs "a against "b in a new tmux window, through lvi-diff.
+map \dr :prompt regs: bg lvi-diffregs "$LVI_INPUT"<CR>
 
 " }}}
+
+map \J !iplvi-reflow -w 100000<CR>
