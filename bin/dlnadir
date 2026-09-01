@@ -1,0 +1,665 @@
+#!/usr/bin/env sh
+# Serve the current directory as a DLNA/UPnP media server (via socat).
+#
+# The directory tree is the menu: each Browse request runs one shallow lr for
+# just that directory, so the server has no index and no state, and new or
+# renamed files show up immediately without a restart. Everything else is
+# mostly hard-coded XML.
+#
+# Requires socat and lr.
+#
+# Usage:
+#
+#     dlnadir
+#     dlnadir -p 8200                 # HTTP port (default 8200)
+#     dlnadir -n 'Movies'             # friendly name shown to clients
+#     dlnadir -i 192.168.0.5          # override the autodetected LAN address
+#     dlnadir -S                      # skip SSDP; serve HTTP only
+#
+# Announces itself via SSDP and answers M-SEARCH on 239.255.255.250:1900, so
+# fdlna, mpv, VLC, Kodi, etc. will discover it. Without discovery, point a
+# client at the device description directly:
+#
+#     http://<ip>:8200/desc.xml
+#
+# A browsable HTML view of the same tree is served at / for debugging.
+#
+# Dotfiles are skipped. Filenames containing a newline are not supported.
+
+NAME=$(basename "$0")
+CR=$(printf '\r')
+TAB=$(printf '\t')
+
+MEDIA_EXT='mp4|m4v|mkv|avi|mov|mpg|mpeg|webm|wmv|flv|ts|m2ts|ogv|mp3|m4a|m4b|aac|flac|ogg|oga|opus|wav|wma|mka|jpg|jpeg|png|gif|bmp|webp|tif|tiff'
+
+fnmatch () { case "$2" in $1) return 0 ;; *) return 1 ;; esac ; }
+
+_lanip () {
+    ip -4 route get 1.1.1.1 2>/dev/null \
+        | awk '{ for (i = 1; i < NF; i++) if ($i == "src") { print $(i+1); exit } }'
+}
+
+# Stable across the forked handlers without keeping any state on disk.
+_uuid () {
+    printf '%s' "${NAME}-$(uname -n)-${1}" \
+        | md5sum \
+        | sed 's/\(........\)\(....\)\(....\)\(....\)\(............\).*/\1-\2-\3-\4-\5/'
+}
+
+_xesc () {
+    sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'
+}
+
+# --- object IDs -----------------------------------------------------------
+#
+# A UPnP ObjectID is an opaque string the client hands back to us, so it can
+# just be the path -- hex-encoded, which keeps it safe in an XML attribute and
+# in a URL with no escaping either way, and keeps the server stateless. The
+# root is "0". LC_ALL=C makes awk work a byte at a time, so any filename
+# encoding survives the round trip.
+
+ORD_AWK='BEGIN { for (i = 0; i < 256; i++) ORD[sprintf("%c", i)] = i }
+function hex(s,   i, r) {
+    for (i = 1; i <= length(s); i++) r = r sprintf("%02x", ORD[substr(s, i, 1)])
+    return r
+}
+'
+
+MIME_AWK='function ext(p,   e) { e = tolower(p); sub(/^.*\./, "", e); return e }
+function mime(p,   e) {
+    e = ext(p)
+    if (e == "mp4" || e == "m4v")   return "video/mp4"
+    if (e == "mkv")                 return "video/x-matroska"
+    if (e == "avi")                 return "video/x-msvideo"
+    if (e == "mov")                 return "video/quicktime"
+    if (e == "mpg" || e == "mpeg")  return "video/mpeg"
+    if (e == "webm")                return "video/webm"
+    if (e == "ogv")                 return "video/ogg"
+    if (e == "wmv")                 return "video/x-ms-wmv"
+    if (e == "flv")                 return "video/x-flv"
+    if (e == "ts" || e == "m2ts")   return "video/mp2t"
+    if (e == "mp3")                 return "audio/mpeg"
+    if (e == "m4a" || e == "m4b" || e == "aac") return "audio/mp4"
+    if (e == "flac")                return "audio/flac"
+    if (e == "ogg" || e == "oga" || e == "opus") return "audio/ogg"
+    if (e == "mka")                 return "audio/x-matroska"
+    if (e == "wav")                 return "audio/x-wav"
+    if (e == "wma")                 return "audio/x-ms-wma"
+    if (e == "jpg" || e == "jpeg")  return "image/jpeg"
+    if (e == "png")                 return "image/png"
+    if (e == "gif")                 return "image/gif"
+    if (e == "bmp")                 return "image/bmp"
+    if (e == "webp")                return "image/webp"
+    if (e == "tif" || e == "tiff")  return "image/tiff"
+    return "application/octet-stream"
+}
+'
+
+_id () {
+    [ "$1" = '.' ] && { printf '0'; return 0; }
+    printf '%s' "$1" | LC_ALL=C awk "$ORD_AWK"'{ printf "%s", hex($0) }'
+}
+
+# Decode and refuse anything that could climb out of the served directory.
+_path () {
+    local id="$1" p
+    [ "$id" = 0 ] && { printf '.'; return 0; }
+    case "$id" in ''|*[!0-9a-f]*) return 1;; esac
+    [ $(( ${#id} % 2 )) -eq 0 ] || return 1
+
+    p="$(printf '%s' "$id" | LC_ALL=C awk '
+        BEGIN { h = "0123456789abcdef" }
+        {   for (i = 1; i <= length($0); i += 2)
+                printf "%c", (index(h, substr($0, i, 1)) - 1) * 16 \
+                             + index(h, substr($0, i + 1, 1)) - 1
+        }')"
+
+    case "$p" in ''|/*|*..*) return 1;; esac
+    printf '%s' "$p"
+}
+
+# --- the directory listing ------------------------------------------------
+#
+# One shallow lr per request. `prune` keeps it from descending, so the cost is
+# proportional to the one directory rather than the whole tree.
+
+_children () {
+    lr -f "%y${TAB}%s${TAB}%P\n" -o n \
+        -t "depth == 1 && ! (name ~~ \".*\") \
+            && (type == d ? prune : (type == f && name =~~ \"\\.(${MEDIA_EXT})$\"))" \
+        "$1" 2>/dev/null \
+        | sort -t "$TAB" -k1,1 -k3,3
+}
+
+# stdin: type <tab> size <tab> name. Emits DIDL containers and items.
+_didl_children () {
+    LC_ALL=C awk -F"$TAB" \
+        -v dir="$1" -v pid="$2" -v si="${3:-0}" -v rc="${4:-0}" -v base="$DLNAD_BASE" \
+        "$ORD_AWK$MIME_AWK"'
+    function esc(s) {
+        gsub(/&/, "\\&amp;", s); gsub(/</, "\\&lt;", s)
+        gsub(/>/, "\\&gt;", s); gsub(/"/, "\\&quot;", s)
+        return s
+    }
+    function upnpclass(m) {
+        if (m ~ /^video\//) return "object.item.videoItem"
+        if (m ~ /^audio\//) return "object.item.audioItem.musicTrack"
+        if (m ~ /^image\//) return "object.item.imageItem.photo"
+        return "object.item"
+    }
+    # Seeking with byte ranges (OP=01), no transcoding (CI=0). Deliberately no
+    # DLNA.ORG_PN profile: strict TVs may sulk, software clients do not care.
+    function features(m) {
+        if (m ~ /^image\//) return "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=00f00000000000000000000000000000"
+        return "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+    }
+    {
+        n++
+        if (n <= si) next
+        if (rc > 0 && shown >= rc) next
+        shown++
+
+        path = (dir == "." ? $3 : dir "/" $3)
+        id = hex(path)
+
+        if ($1 == "d") {
+            printf "<container id=\"%s\" parentID=\"%s\" restricted=\"1\" searchable=\"0\">", id, pid
+            printf "<dc:title>%s</dc:title>", esc($3)
+            printf "<upnp:class>object.container.storageFolder</upnp:class></container>"
+        } else {
+            m = mime($3)
+            title = $3; sub(/\.[^.]*$/, "", title)
+            printf "<item id=\"%s\" parentID=\"%s\" restricted=\"1\">", id, pid
+            printf "<dc:title>%s</dc:title>", esc(title)
+            printf "<upnp:class>%s</upnp:class>", upnpclass(m)
+            printf "<res protocolInfo=\"http-get:*:%s:%s\" size=\"%s\">%s/m/%s</res>", \
+                m, features(m), $2, base, id
+            printf "</item>"
+        }
+    }'
+}
+
+_mime () { printf '%s\n' "$1" | awk "$MIME_AWK"'{ print mime($0) }'; }
+
+# --- DIDL / SOAP ----------------------------------------------------------
+
+_didl_head () {
+    printf '%s' '<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" xmlns:dlna="urn:schemas-dlna-org:metadata-1-0/">'
+}
+
+# BrowseMetadata: describe the object itself. A single synthetic listing line
+# lets _didl_children do the work.
+_meta () {
+    local path="$1" parent size type
+
+    if [ "$path" = '.' ]; then
+        printf '<container id="0" parentID="-1" restricted="1" searchable="0"><dc:title>%s</dc:title><upnp:class>object.container.storageFolder</upnp:class></container>' \
+            "$(printf '%s' "$DLNAD_NAME" | _xesc)"
+        return
+    fi
+
+    parent="$(dirname "$path")"
+    if [ -d "$path" ]; then type=d; size=0
+    else type=f; size="$(wc -c < "$path")"
+    fi
+
+    printf '%s\t%s\t%s\n' "$type" "$size" "$(basename "$path")" \
+        | _didl_children "$parent" "$(_id "$parent")"
+}
+
+_soap () {
+    printf '<?xml version="1.0" encoding="utf-8"?>
+<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body>%s</s:Body></s:Envelope>' "$1"
+}
+
+_fault () {
+    _soap '<s:Fault><faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring><detail><UPnPError xmlns="urn:schemas-upnp-org:control-1-0"><errorCode>701</errorCode><errorDescription>No such object</errorDescription></UPnPError></detail></s:Fault>'
+}
+
+_browse () {
+    local id="${1:-0}" flag="$2" si="${3:-0}" rc="${4:-0}"
+    local path kids didl total returned
+
+    path="$(_path "$id")" || { _fault; return; }
+    [ -e "$path" ] || { _fault; return; }
+
+    case "$flag" in
+    BrowseMetadata)
+        didl="$(_didl_head; _meta "$path"; printf '%s' '</DIDL-Lite>')"
+        total=1
+        returned=1
+        ;;
+    *)
+        if [ -d "$path" ]; then
+            kids="$(_children "$path")"
+            total=0
+            [ -n "$kids" ] && total="$(printf '%s\n' "$kids" | wc -l)"
+
+            returned=$(( total - si ))
+            [ "$returned" -lt 0 ] && returned=0
+            [ "$rc" -gt 0 ] && [ "$rc" -lt "$returned" ] && returned="$rc"
+
+            didl="$(_didl_head
+                [ -n "$kids" ] &&
+                    printf '%s\n' "$kids" | _didl_children "$path" "$id" "$si" "$rc"
+                printf '%s' '</DIDL-Lite>')"
+        else
+            # An item has no children.
+            didl="$(_didl_head; printf '%s' '</DIDL-Lite>')"
+            total=0
+            returned=0
+        fi
+        ;;
+    esac
+
+    _soap "$(printf '<u:BrowseResponse xmlns:u="urn:schemas-upnp-org:service:ContentDirectory:1"><Result>%s</Result><NumberReturned>%s</NumberReturned><TotalMatches>%s</TotalMatches><UpdateID>1</UpdateID></u:BrowseResponse>' \
+        "$(printf '%s' "$didl" | _xesc)" "$returned" "$total")"
+}
+
+# --- hard-coded descriptions ----------------------------------------------
+
+_desc () {
+    printf '<?xml version="1.0" encoding="utf-8"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0">
+  <specVersion><major>1</major><minor>0</minor></specVersion>
+  <device>
+    <deviceType>urn:schemas-upnp-org:device:MediaServer:1</deviceType>
+    <friendlyName>%s</friendlyName>
+    <manufacturer>%s</manufacturer>
+    <modelName>%s</modelName>
+    <modelNumber>1</modelNumber>
+    <UDN>uuid:%s</UDN>
+    <dlna:X_DLNADOC xmlns:dlna="urn:schemas-dlna-org:device-1-0">DMS-1.50</dlna:X_DLNADOC>
+    <presentationURL>/</presentationURL>
+    <serviceList>
+      <service>
+        <serviceType>urn:schemas-upnp-org:service:ContentDirectory:1</serviceType>
+        <serviceId>urn:upnp-org:serviceId:ContentDirectory</serviceId>
+        <SCPDURL>/cd.xml</SCPDURL>
+        <controlURL>/upnp/control/ContentDirectory</controlURL>
+        <eventSubURL>/upnp/event/ContentDirectory</eventSubURL>
+      </service>
+      <service>
+        <serviceType>urn:schemas-upnp-org:service:ConnectionManager:1</serviceType>
+        <serviceId>urn:upnp-org:serviceId:ConnectionManager</serviceId>
+        <SCPDURL>/cm.xml</SCPDURL>
+        <controlURL>/upnp/control/ConnectionManager</controlURL>
+        <eventSubURL>/upnp/event/ConnectionManager</eventSubURL>
+      </service>
+    </serviceList>
+  </device>
+</root>
+' "$(printf '%s' "$DLNAD_NAME" | _xesc)" "$NAME" "$NAME" "$DLNAD_UUID"
+}
+
+_scpd_cd () {
+    printf '<?xml version="1.0" encoding="utf-8"?>
+<scpd xmlns="urn:schemas-upnp-org:service-1-0">
+  <specVersion><major>1</major><minor>0</minor></specVersion>
+  <actionList>
+    <action><name>Browse</name><argumentList>
+      <argument><name>ObjectID</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_ObjectID</relatedStateVariable></argument>
+      <argument><name>BrowseFlag</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_BrowseFlag</relatedStateVariable></argument>
+      <argument><name>Filter</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_Filter</relatedStateVariable></argument>
+      <argument><name>StartingIndex</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_Index</relatedStateVariable></argument>
+      <argument><name>RequestedCount</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_Count</relatedStateVariable></argument>
+      <argument><name>SortCriteria</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_SortCriteria</relatedStateVariable></argument>
+      <argument><name>Result</name><direction>out</direction><relatedStateVariable>A_ARG_TYPE_Result</relatedStateVariable></argument>
+      <argument><name>NumberReturned</name><direction>out</direction><relatedStateVariable>A_ARG_TYPE_Count</relatedStateVariable></argument>
+      <argument><name>TotalMatches</name><direction>out</direction><relatedStateVariable>A_ARG_TYPE_Count</relatedStateVariable></argument>
+      <argument><name>UpdateID</name><direction>out</direction><relatedStateVariable>A_ARG_TYPE_UpdateID</relatedStateVariable></argument>
+    </argumentList></action>
+    <action><name>GetSearchCapabilities</name><argumentList>
+      <argument><name>SearchCaps</name><direction>out</direction><relatedStateVariable>SearchCapabilities</relatedStateVariable></argument>
+    </argumentList></action>
+    <action><name>GetSortCapabilities</name><argumentList>
+      <argument><name>SortCaps</name><direction>out</direction><relatedStateVariable>SortCapabilities</relatedStateVariable></argument>
+    </argumentList></action>
+    <action><name>GetSystemUpdateID</name><argumentList>
+      <argument><name>Id</name><direction>out</direction><relatedStateVariable>SystemUpdateID</relatedStateVariable></argument>
+    </argumentList></action>
+  </actionList>
+  <serviceStateTable>
+    <stateVariable sendEvents="no"><name>A_ARG_TYPE_ObjectID</name><dataType>string</dataType></stateVariable>
+    <stateVariable sendEvents="no"><name>A_ARG_TYPE_Result</name><dataType>string</dataType></stateVariable>
+    <stateVariable sendEvents="no"><name>A_ARG_TYPE_BrowseFlag</name><dataType>string</dataType>
+      <allowedValueList><allowedValue>BrowseMetadata</allowedValue><allowedValue>BrowseDirectChildren</allowedValue></allowedValueList>
+    </stateVariable>
+    <stateVariable sendEvents="no"><name>A_ARG_TYPE_Filter</name><dataType>string</dataType></stateVariable>
+    <stateVariable sendEvents="no"><name>A_ARG_TYPE_SortCriteria</name><dataType>string</dataType></stateVariable>
+    <stateVariable sendEvents="no"><name>A_ARG_TYPE_Index</name><dataType>ui4</dataType></stateVariable>
+    <stateVariable sendEvents="no"><name>A_ARG_TYPE_Count</name><dataType>ui4</dataType></stateVariable>
+    <stateVariable sendEvents="no"><name>A_ARG_TYPE_UpdateID</name><dataType>ui4</dataType></stateVariable>
+    <stateVariable sendEvents="no"><name>SearchCapabilities</name><dataType>string</dataType></stateVariable>
+    <stateVariable sendEvents="no"><name>SortCapabilities</name><dataType>string</dataType></stateVariable>
+    <stateVariable sendEvents="yes"><name>SystemUpdateID</name><dataType>ui4</dataType></stateVariable>
+  </serviceStateTable>
+</scpd>
+'
+}
+
+_scpd_cm () {
+    printf '<?xml version="1.0" encoding="utf-8"?>
+<scpd xmlns="urn:schemas-upnp-org:service-1-0">
+  <specVersion><major>1</major><minor>0</minor></specVersion>
+  <actionList>
+    <action><name>GetProtocolInfo</name><argumentList>
+      <argument><name>Source</name><direction>out</direction><relatedStateVariable>SourceProtocolInfo</relatedStateVariable></argument>
+      <argument><name>Sink</name><direction>out</direction><relatedStateVariable>SinkProtocolInfo</relatedStateVariable></argument>
+    </argumentList></action>
+  </actionList>
+  <serviceStateTable>
+    <stateVariable sendEvents="yes"><name>SourceProtocolInfo</name><dataType>string</dataType></stateVariable>
+    <stateVariable sendEvents="yes"><name>SinkProtocolInfo</name><dataType>string</dataType></stateVariable>
+    <stateVariable sendEvents="yes"><name>CurrentConnectionIDs</name><dataType>string</dataType></stateVariable>
+  </serviceStateTable>
+</scpd>
+'
+}
+
+# --- HTTP -----------------------------------------------------------------
+
+HTTP_METHOD=''
+HTTP_PATH=''
+HTTP_VERSION=''
+
+rep () {
+    local status="${1:?Status is required.}"
+    shift 1
+
+    printf '%s %s %s\n' "$status" "$HTTP_METHOD" "$HTTP_PATH" 1>&2
+    printf 'HTTP/1.1 %s\r\n' "$status"
+    for hdr in "$@"; do
+        printf '%s\r\n' "$hdr"
+    done
+    printf 'Connection: close\r\n\r\n'
+}
+
+repbody () {
+    local ctype="$1" body="$2"
+    shift 2
+    rep '200 OK' \
+        "Content-Type: ${ctype}" \
+        "Content-Length: $(printf '%s' "$body" | wc -c)" \
+        "$@"
+    printf '%s' "$body"
+}
+
+http () {
+    local clen=0 range='' soapaction='' body=''
+
+    read -r HTTP_METHOD HTTP_PATH HTTP_VERSION
+    while IFS=": " read -r hdr val; do
+        # stdin never closes in a socat exec so stop after the headers end.
+        [ "$hdr" = "$CR" ] && break
+        val="${val%$CR}"
+
+        case "$hdr" in
+            Content-Length|CONTENT-LENGTH|content-length) clen="$val";;
+            Range|RANGE|range) range="$val";;
+            SOAPAction|SOAPACTION|Soapaction|soapaction) soapaction="$val";;
+        esac
+    done
+
+    HTTP_PATH="${HTTP_PATH%%\?*}"
+
+    case "$HTTP_PATH" in
+    /desc.xml) repbody 'text/xml; charset="utf-8"' "$(_desc)" 'EXT:'; exit;;
+    /cd.xml)   repbody 'text/xml; charset="utf-8"' "$(_scpd_cd)" 'EXT:'; exit;;
+    /cm.xml)   repbody 'text/xml; charset="utf-8"' "$(_scpd_cm)" 'EXT:'; exit;;
+    /favicon.ico) rep '404 Not Found'; exit;;
+    esac
+
+    # Eventing is not implemented; a plausible SID keeps clients happy.
+    if [ "$HTTP_METHOD" = SUBSCRIBE ]; then
+        rep '200 OK' "SID: uuid:${DLNAD_UUID}" 'TIMEOUT: Second-1800'
+        exit
+    fi
+    if [ "$HTTP_METHOD" = UNSUBSCRIBE ]; then
+        rep '200 OK'; exit
+    fi
+
+    if [ "$HTTP_METHOD" = POST ]; then
+        [ "$clen" -gt 0 ] 2>/dev/null && body="$(head -c "$clen")"
+
+        case "$soapaction" in
+        *'#Browse'*)
+            repbody 'text/xml; charset="utf-8"' "$(_browse \
+                "$(_arg ObjectID "$body")" \
+                "$(_arg BrowseFlag "$body")" \
+                "$(_arg StartingIndex "$body")" \
+                "$(_arg RequestedCount "$body")")" 'EXT:'
+            ;;
+        *'#GetSystemUpdateID'*)
+            repbody 'text/xml; charset="utf-8"' "$(_soap '<u:GetSystemUpdateIDResponse xmlns:u="urn:schemas-upnp-org:service:ContentDirectory:1"><Id>1</Id></u:GetSystemUpdateIDResponse>')" 'EXT:'
+            ;;
+        *'#GetSearchCapabilities'*)
+            repbody 'text/xml; charset="utf-8"' "$(_soap '<u:GetSearchCapabilitiesResponse xmlns:u="urn:schemas-upnp-org:service:ContentDirectory:1"><SearchCaps></SearchCaps></u:GetSearchCapabilitiesResponse>')" 'EXT:'
+            ;;
+        *'#GetSortCapabilities'*)
+            repbody 'text/xml; charset="utf-8"' "$(_soap '<u:GetSortCapabilitiesResponse xmlns:u="urn:schemas-upnp-org:service:ContentDirectory:1"><SortCaps></SortCaps></u:GetSortCapabilitiesResponse>')" 'EXT:'
+            ;;
+        *'#GetProtocolInfo'*)
+            repbody 'text/xml; charset="utf-8"' "$(_soap '<u:GetProtocolInfoResponse xmlns:u="urn:schemas-upnp-org:service:ConnectionManager:1"><Source>http-get:*:*:*</Source><Sink></Sink></u:GetProtocolInfoResponse>')" 'EXT:'
+            ;;
+        *)
+            rep '501 Not Implemented'
+            ;;
+        esac
+        exit
+    fi
+
+    case "$HTTP_PATH" in
+    /m/*) _serve "${HTTP_PATH#/m/}"; exit;;
+    /b/*) _listing "${HTTP_PATH#/b/}"; exit;;
+    /)    _listing 0; exit;;
+    esac
+
+    rep '404 Not Found'
+}
+
+# Pull a scalar out of the SOAP body. Good enough: control points do not send
+# these values namespaced or attributed.
+_arg () {
+    printf '%s' "$2" \
+        | tr -d '\n' \
+        | sed -n "s|.*<\(.*:\)\{0,1\}$1[^>]*>\([^<]*\)</.*|\2|p" \
+        | head -1
+}
+
+_serve () {
+    local id="$1" rpath total start end len ctype
+
+    rpath="$(_path "$id")" || { rep '400 Bad Request'; exit; }
+    { [ -f "$rpath" ] && [ -r "$rpath" ]; } || { rep '404 Not Found'; exit; }
+
+    ctype="$(_mime "$rpath")"
+    total="$(wc -c < "$rpath")"
+
+    local dlna_hdrs='contentFeatures.dlna.org: DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000'
+    local xfer='transferMode.dlna.org: Streaming'
+    fnmatch 'image/*' "$ctype" && xfer='transferMode.dlna.org: Interactive'
+
+    if [ -n "$range" ]; then
+        local spec="${range#bytes=}"
+        start="${spec%%-*}"
+        end="${spec#*-}"
+        [ -z "$start" ] && start=0
+        { [ -z "$end" ] || [ "$end" -ge "$total" ]; } && end=$(( total - 1 ))
+
+        if [ "$start" -gt "$end" ]; then
+            rep '416 Requested Range Not Satisfiable' "Content-Range: bytes */$total"
+            exit
+        fi
+
+        len=$(( end - start + 1 ))
+        rep '206 Partial Content' \
+            "Content-Type: ${ctype}" \
+            "Content-Length: ${len}" \
+            "Content-Range: bytes ${start}-${end}/${total}" \
+            'Accept-Ranges: bytes' "$xfer" "$dlna_hdrs"
+        [ "$HTTP_METHOD" = GET ] &&
+            tail -c "+$(( start + 1 ))" "$rpath" | head -c "$len"
+    else
+        rep '200 OK' \
+            "Content-Type: ${ctype}" \
+            "Content-Length: ${total}" \
+            'Accept-Ranges: bytes' "$xfer" "$dlna_hdrs"
+        [ "$HTTP_METHOD" = GET ] && cat "$rpath"
+    fi
+}
+
+# The same tree over plain HTML, for looking at without a DLNA client.
+_listing () {
+    local id="$1" path body up
+
+    path="$(_path "$id")" || { rep '400 Bad Request'; exit; }
+    [ -d "$path" ] || { rep '404 Not Found'; exit; }
+
+    [ "$path" = '.' ] && up='' || up="$(_id "$(dirname "$path")")"
+
+    body="$(printf '<!doctype html><title>%s</title><h1>%s</h1>' \
+                "$(printf '%s' "$DLNAD_NAME" | _xesc)" \
+                "$(printf '%s' "${path#.}" | _xesc)"
+        printf '<p><a href="/desc.xml">desc.xml</a>'
+        [ -n "$up" ] && printf ' &middot; <a href="/b/%s">[up]</a>' "$up"
+        printf '</p><ul>'
+        _children "$path" | LC_ALL=C awk -F"$TAB" -v dir="$path" "$ORD_AWK"'
+            function esc(s) {
+                gsub(/&/, "\\&amp;", s); gsub(/</, "\\&lt;", s); gsub(/>/, "\\&gt;", s)
+                return s
+            }
+            {   path = (dir == "." ? $3 : dir "/" $3)
+                printf "<li><a href=\"/%s/%s\">%s%s</a></li>", \
+                    ($1 == "d" ? "b" : "m"), hex(path), esc($3), ($1 == "d" ? "/" : "")
+            }'
+        printf '</ul>')"
+
+    repbody 'text/html; charset=utf-8' "$body"
+}
+
+# --- SSDP -----------------------------------------------------------------
+
+_ssdp_targets () {
+    printf 'upnp:rootdevice\nuuid:%s\nurn:schemas-upnp-org:device:MediaServer:1\nurn:schemas-upnp-org:service:ContentDirectory:1\n' \
+        "$DLNAD_UUID"
+}
+
+_usn () {
+    case "$1" in uuid:*) printf '%s' "$1";;
+    *) printf 'uuid:%s::%s' "$DLNAD_UUID" "$1";;
+    esac
+}
+
+# One M-SEARCH datagram in, one (or several) unicast replies out. socat's
+# UDP4-RECVFROM sends whatever we write back to the sender.
+ssdp () {
+    local req st
+    req="$(dd bs=2048 count=1 2>/dev/null | tr -d '\000')"
+
+    # Our own multicast NOTIFYs loop back to this listener; ignore them quietly.
+    fnmatch 'M-SEARCH*' "$req" || exit 0
+
+    st="$(printf '%s' "$req" \
+        | sed -n 's/^[Ss][Tt]:[[:space:]]*\([^[:space:]]*\).*/\1/p' \
+        | tr -d "$CR" | head -1)"
+
+    printf 'M-SEARCH %s from %s\n' "${st:-?}" "${SOCAT_PEERADDR:-?}" 1>&2
+
+    _ssdp_targets | while read -r nt; do
+        case "$st" in
+            'ssdp:all'|"$nt") ;;
+            *) continue;;
+        esac
+        printf '  reply %s\n' "$nt" 1>&2
+        printf 'HTTP/1.1 200 OK\r
+CACHE-CONTROL: max-age=1800\r
+DATE: %s\r
+EXT:\r
+LOCATION: %s/desc.xml\r
+SERVER: %s UPnP/1.0 %s/1\r
+ST: %s\r
+USN: %s\r
+Content-Length: 0\r
+\r\n' "$(date -u +'%a, %d %b %Y %T GMT')" "$DLNAD_BASE" "$(uname -sr)" \
+      "$NAME" "$nt" "$(_usn "$nt")"
+    done
+}
+
+_notify () {
+    local nts="$1" nt
+    _ssdp_targets | while read -r nt; do
+        printf 'NOTIFY * HTTP/1.1\r
+HOST: 239.255.255.250:1900\r
+CACHE-CONTROL: max-age=1800\r
+LOCATION: %s/desc.xml\r
+NT: %s\r
+NTS: %s\r
+SERVER: %s UPnP/1.0 %s/1\r
+USN: %s\r
+Content-Length: 0\r
+\r\n' "$DLNAD_BASE" "$nt" "$nts" "$(uname -sr)" "$NAME" "$(_usn "$nt")" \
+        | socat -u STDIO "UDP4-DATAGRAM:239.255.255.250:1900,ttl=4" 2>/dev/null
+    done
+}
+
+# --- main -----------------------------------------------------------------
+
+main () {
+    local opt OPTIND OPTARG
+    local port=8200 ip='' name='' nossdp='' ssdp_pid='' ann_pid=''
+
+    while getopts hp:i:n:Sx opt; do
+        case $opt in
+        h) awk 'NR == 1 { next } /^$/ { exit } { print substr($0, 3) }' "$0"
+           exit;;
+        p) port="$OPTARG";;
+        i) ip="$OPTARG";;
+        n) name="$OPTARG";;
+        S) nossdp=1;;
+        x) set -x;;
+        esac
+    done
+    shift $(( OPTIND - 1 ))
+
+    # Re-exec as a request handler under socat.
+    if [ $# -gt 0 ]; then
+        "$1"
+        return
+    fi
+
+    : "${ip:=$(_lanip)}"
+    if [ -z "$ip" ]; then
+        printf '%s: cannot detect a LAN address; use -i\n' "$NAME" 1>&2
+        exit 1
+    fi
+
+    export DLNAD_PORT="$port"
+    export DLNAD_NAME="${name:-${NAME} ${PWD##*/} on $(uname -n)}"
+    export DLNAD_BASE="http://${ip}:${port}"
+    export DLNAD_UUID="$(_uuid "$port")"
+
+    printf '%s: %s\n%s: uuid:%s\n%s: serving %s\n' \
+        "$NAME" "$DLNAD_BASE/desc.xml" "$NAME" "$DLNAD_UUID" \
+        "$NAME" "$PWD" 1>&2
+
+    if [ -z "$nossdp" ]; then
+        socat "UDP4-RECVFROM:1900,ip-add-membership=239.255.255.250:0.0.0.0,reuseaddr,fork" \
+            EXEC:"${0} ssdp" &
+        ssdp_pid=$!
+        # UDP is lossy and a missed announcement means an already-running
+        # control point never learns about us, so say it more than once.
+        (
+            _notify ssdp:alive
+            sleep 2
+            while :; do _notify ssdp:alive; sleep 900; done
+        ) &
+        ann_pid=$!
+        trap 'trap - EXIT; _notify ssdp:byebye; kill '"$ssdp_pid $ann_pid"' 2>/dev/null; exit' \
+            INT TERM EXIT
+    fi
+
+    socat "TCP-LISTEN:${port},fork,reuseaddr" EXEC:"${0} http"
+}
+
+main "$@"
