@@ -1,6 +1,7 @@
 {
   "tui": "fullscreen",
   "editorMode": "vim",
+  "cleanupPeriodDays": 365,
   "agentPushNotifEnabled": true,
   "viewMode": "focus",
   "hooks": {
