@@ -24,6 +24,7 @@ www.goodreads.com, Amazon
 !*.github.com, Code
 !*.githubusercontent.com, Code
 !*.gitlab.com, Code
+!*.gitlab.io, Code
 devdocs.io, DevDocs
 !*.figma.com, DevDocs
 shoelace.style, DevDocs
@@ -44,9 +45,11 @@ chatgpt.com, LLM
 !*.microsoftonline.com, Microsoft
 !*.office.com, Microsoft
 !*.xbox.com, Microsoft
+www.nytimes.com, News
 127.0.0.1, No Container
 192.168.1.1, No Container
 192.168.121.10, No Container
+ctxos.test, No Container
 [fd00:cafe::1], No Container
 localhost, No Container
 zimbra.xmission.com, Personal
