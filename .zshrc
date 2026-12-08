@@ -256,6 +256,16 @@ compdef mkcd=mkdir
 # Useful for mucking around with temporary files that will be auto-deleted.
 cdtmp() { cd $(mktemp -d --suffix="-${1:-"cdtmp"}") }
 
+# Open $EDITOR on a file in a disposable directory; print its path on exit.
+# Optional arg is the filename (an extension gets you syntax highlighting).
+vitmp() {
+    local dir
+    dir=$(mktemp -d --suffix="-vitmp") || return
+    local file="${dir}/${1:-"vitmp"}"
+    ${=EDITOR:-vi} "$file"
+    print -r -- "$file"
+}
+
 # Export all environment variables defined in an .env file.
 senv() { set -a; source .env; set +a; }
 
