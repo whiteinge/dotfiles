@@ -12,6 +12,7 @@ bootstrap-yt-dlp -- Bootstrap a yt-dlp install
 busywork -- Silly functions to make a terminal look busy like in a movie
 caffeine -- Prevent the screensaver from activating or the screen from sleeping
 chop -- Chop lines to available terminal width
+claude-status -- Track what each Claude Code session is doing; show it in tmux and jump to it
 click -- Use a fuzzy-finder to open URLs found in the scrollback buffer
 clip -- A wrapper around xclip to make using the clipboard faster
 cloc-git -- Temporarily clone a repository and run cloc on it

@@ -15,7 +15,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "~/src/cc-board/hook.py"
+            "command": "~/bin/claude-status hook"
           }
         ]
       }
@@ -25,7 +25,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "~/src/cc-board/hook.py"
+            "command": "~/bin/claude-status hook"
           }
         ]
       }
@@ -35,7 +35,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "~/src/cc-board/hook.py"
+            "command": "~/bin/claude-status hook"
           }
         ]
       }
@@ -45,7 +45,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "~/src/cc-board/hook.py"
+            "command": "~/bin/claude-status hook"
           }
         ]
       }
@@ -55,7 +55,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "~/src/cc-board/hook.py"
+            "command": "~/bin/claude-status hook"
           }
         ]
       }
@@ -65,7 +65,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "~/src/cc-board/hook.py"
+            "command": "~/bin/claude-status hook"
           }
         ]
       }
@@ -75,7 +75,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "~/src/cc-board/hook.py"
+            "command": "~/bin/claude-status hook"
           }
         ]
       }
@@ -85,7 +85,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "~/src/cc-board/hook.py"
+            "command": "~/bin/claude-status hook"
           }
         ]
       }
@@ -95,7 +95,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "~/src/cc-board/hook.py"
+            "command": "~/bin/claude-status hook"
           }
         ]
       }
@@ -106,7 +106,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "~/src/cc-board/hook.py"
+            "command": "~/bin/claude-status hook"
           }
         ]
       }

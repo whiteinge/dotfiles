@@ -1,0 +1,391 @@
+#!/usr/bin/python3 -IS
+# Track what each Claude Code session is doing and show it in tmux
+"""
+Usage:
+    claude-status hook      record a hook event (JSON on stdin); register for
+                            every event listed below in ~/.claude/settings.json
+    claude-status list      print sessions, most urgent first
+    claude-status pick      choose a session with fzy and switch tmux to it
+    claude-status refresh   push the summary to tmux now
+
+The hook writes one JSON file per session to $XDG_CACHE_HOME/claude-status/
+sessions/ (consumers like ~/src/cc-board read them). When a session's state
+changes it also sets the tmux global option @claude_summary to ready-styled
+counts per state, zeros left out, the needs-you count reversed:
+
+    1! 2◐ 1✓ 3·        needs you, working, done, idle
+
+Use it in status-right as #{@claude_summary}. Running refresh periodically
+(e.g. from #() in status-right) catches what no hook reports: sessions that
+died without SessionEnd and done sessions going idle after 30 minutes.
+
+Event mapping:
+    SessionStart                 idle (source=compact keeps the current state)
+    UserPromptSubmit             working
+    PreToolUse                   working + tool; AskUserQuestion/ExitPlanMode
+                                 -> needs_you
+    PostToolUse(Failure)         working (any prompt was answered)
+    Notification                 needs_you for permission/elicitation/input
+    Stop                         done
+    StopFailure, Interrupt       done + error / interrupted
+    SessionEnd                   delete the file
+
+As a hook it never prints (SessionStart/UserPromptSubmit stdout would reach
+Claude's context) and always exits 0, so it can't get in Claude's way.
+"""
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+STATE_DIR = os.path.join(
+    os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
+    "claude-status", "sessions")
+
+IDLE_AFTER = 30 * 60        # a "done" session quiet this long reads as idle
+FORGET_AFTER = 24 * 3600    # files without a recorded process: assume dead
+
+ORDER = {"needs_you": 0, "working": 1, "done": 2, "idle": 3}
+GLYPH = {"needs_you": "!", "working": "◐", "done": "✓", "idle": "·"}
+
+# Tools that block on the user rather than doing work.
+ASKING_TOOLS = {"AskUserQuestion": "question", "ExitPlanMode": "plan"}
+
+# Notification types that mean "come look at this terminal".
+NEEDS_YOU_NOTIFICATIONS = {
+    "permission_prompt": "permission",
+    "elicitation_dialog": "input",
+    "elicitation_url_dialog": "input",
+    "agent_needs_input": "input",
+}
+
+TITLE_RE = re.compile(r'"(customTitle|aiTitle)":"((?:[^"\\]|\\.)*)"')
+
+
+### State files.
+
+def load(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save(path, data):
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    with open(tmp, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+
+
+def read_stat(pid):
+    with open("/proc/%d/stat" % pid) as f:
+        stat = f.read()
+    return stat
+
+
+def claude_process():
+    """(pid, starttime) of the claude process running this hook, or None.
+
+    Lets readers drop sessions whose process died without SessionEnd.
+    starttime guards against PID reuse.
+    """
+    pid = os.getppid()
+    for _ in range(6):
+        try:
+            stat = read_stat(pid)
+        except OSError:
+            return None
+        comm = stat[stat.index("(") + 1:stat.rindex(")")]
+        fields = stat[stat.rindex(")") + 2:].split()
+        if comm == "claude":
+            return [pid, int(fields[19])]
+        pid = int(fields[1])
+        if pid <= 1:
+            return None
+    return None
+
+
+def proc_alive(proc):
+    try:
+        pid, start = proc
+        stat = read_stat(pid)
+        return int(stat[stat.rindex(")") + 2:].split()[19]) == start
+    except Exception:
+        return False
+
+
+def load_sessions(now):
+    """Live sessions; deletes the files of dead ones."""
+    sessions = []
+    for path in glob.glob(os.path.join(STATE_DIR, "*.json")):
+        s = load(path)
+        if not s:
+            continue
+        proc = s.get("proc")
+        dead = not proc_alive(proc) if proc else now - s.get("updated", 0) > FORGET_AFTER
+        if dead:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            continue
+        sessions.append(s)
+    return sessions
+
+
+def effective_state(s, now):
+    st = s.get("state") or "idle"
+    if st == "done" and now - s.get("updated", now) > IDLE_AFTER:
+        return "idle"
+    return st if st in ORDER else "idle"
+
+
+def sort_key(s, now):
+    """Needs you, then working (longest first), then done and idle (newest first)."""
+    st = effective_state(s, now)
+    since = s.get("since", 0)
+    return (ORDER[st], since if st in ("needs_you", "working") else -since)
+
+
+def transcript_title(path, tail=256 * 1024):
+    """Best-effort session title from the transcript's tail.
+
+    Not a documented interface: Claude Code appends {"type":"custom-title",
+    "customTitle":...} after /rename and {"type":"ai-title","aiTitle":...}
+    periodically. A custom title wins over the AI one.
+    """
+    if not path:
+        return None
+    with open(os.path.expanduser(path), "rb") as f:
+        f.seek(0, 2)
+        f.seek(max(0, f.tell() - tail))
+        text = f.read().decode("utf-8", "replace")
+    found = {}
+    for key, val in TITLE_RE.findall(text):
+        found[key] = val  # last occurrence wins
+    val = found.get("customTitle") or found.get("aiTitle")
+    return json.loads('"%s"' % val) if val else None
+
+
+### tmux.
+
+def tmux(*args):
+    """Run tmux, returning stdout, or None if there's no server or it fails."""
+    try:
+        p = subprocess.run(("tmux",) + args, capture_output=True, text=True,
+                           timeout=2, stdin=subprocess.DEVNULL)
+    except Exception:
+        return None
+    return p.stdout if p.returncode == 0 else None
+
+
+def tmux_summary(now):
+    """@claude_summary: session counts by state, e.g. "1! 2◐ 1✓ 3·".
+
+    States with no sessions are left out; the needs-you count is reversed.
+    """
+    counts = {}
+    for s in load_sessions(now):
+        st = effective_state(s, now)
+        counts[st] = counts.get(st, 0) + 1
+    parts = []
+    for st in ORDER:
+        if counts.get(st):
+            part = "%d%s" % (counts[st], GLYPH[st])
+            if st == "needs_you":
+                part = "#[reverse,bold]%s#[default]" % part
+            parts.append(part)
+    return " ".join(parts)
+
+
+def push_tmux(now):
+    """Set the global @claude_summary option."""
+    tmux("set", "-g", "@claude_summary", tmux_summary(now))
+
+
+def switch_to(pane):
+    if tmux("switch-client", "-t", pane, ";", "select-window", "-t", pane,
+            ";", "select-pane", "-t", pane) is None:
+        tmux("display-message", "claude-status: can't switch to %s" % pane)
+
+
+### Commands.
+
+def cmd_hook():
+    ev = json.load(sys.stdin)
+    sid = ev.get("session_id") or ""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", sid):
+        return
+    name = ev.get("hook_event_name")
+    path = os.path.join(STATE_DIR, sid + ".json")
+    now = time.time()
+
+    if name == "SessionEnd":
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        push_tmux(now)
+        return
+
+    os.makedirs(STATE_DIR, exist_ok=True)
+    cur = load(path)
+    state = cur.get("state")
+    tool = cur.get("tool")
+    detail = None
+
+    if name == "SessionStart":
+        # compact fires mid-session: keep whatever state we had.
+        if not (cur and ev.get("source") == "compact"):
+            state, tool = "idle", None
+    elif name == "UserPromptSubmit":
+        state, tool = "working", None
+    elif name == "PreToolUse":
+        tool = ev.get("tool_name") or tool
+        if tool in ASKING_TOOLS:
+            state, detail = "needs_you", ASKING_TOOLS[tool]
+        else:
+            state = "working"
+    elif name in ("PostToolUse", "PostToolUseFailure"):
+        # The tool ran, so any permission prompt or question was answered.
+        state = "working"
+    elif name == "Notification":
+        kind = NEEDS_YOU_NOTIFICATIONS.get(ev.get("notification_type"))
+        if not kind:
+            return  # idle_prompt, auth_*, etc.: nothing new to show
+        state, detail = "needs_you", kind
+    elif name == "Stop":
+        state = "done"
+    elif name == "StopFailure":
+        state, detail = "done", "error: %s" % (ev.get("error") or "unknown")
+    elif name == "Interrupt":
+        state, detail = "done", "interrupted"
+    else:
+        return
+
+    if detail is None and state == cur.get("state"):
+        detail = cur.get("detail")  # keep e.g. "error" while state is unchanged
+    if state in ("working", "idle"):
+        detail = None
+
+    title = ev.get("session_title") or cur.get("title")
+    if name in ("SessionStart", "UserPromptSubmit", "Stop") and not ev.get("session_title"):
+        try:
+            title = transcript_title(ev.get("transcript_path")) or title
+        except Exception:
+            pass
+
+    cwd = ev.get("cwd") or cur.get("cwd") or ""
+    save(path, {
+        "session_id": sid,
+        "project": os.path.basename(cwd.rstrip("/")) or cwd or "?",
+        "cwd": cwd,
+        "state": state,
+        "detail": detail,
+        "tool": tool,
+        "title": title,
+        "proc": claude_process() or cur.get("proc"),
+        "tmux_pane": os.environ.get("TMUX_PANE") or cur.get("tmux_pane"),
+        # 'since' moves only when the state changes, so a working session's
+        # age is how long it has been working, not since its last tool call.
+        "since": (cur.get("since") or now) if state == cur.get("state") else now,
+        "updated": now,
+    })
+    # Tool calls are the bulk of events and don't change the counts, so skip
+    # the tmux round trip unless the state did.
+    if state != cur.get("state"):
+        push_tmux(now)
+
+
+def status_text(s, st):
+    detail, tool = s.get("detail"), s.get("tool")
+    if st == "needs_you":
+        if detail == "permission" and tool:
+            return "permission · " + tool
+        return {"plan": "plan approval"}.get(detail, detail or "input")
+    if st == "working":
+        return "working · " + tool if tool else "working"
+    if st == "done":
+        return "done · " + detail if detail else "done"
+    return "idle"
+
+
+def clock(ts, now):
+    """When a state began: "14:02" today, "Tue 14:02" this week, else "Dec 3"."""
+    t, n = time.localtime(ts), time.localtime(now)
+    if t[:3] == n[:3]:
+        return time.strftime("%H:%M", t)
+    if now - ts < 6 * 86400:
+        return time.strftime("%a %H:%M", t)
+    return time.strftime("%b %-d", t)
+
+
+def lines(now):
+    """(pane, text) per live session, most urgent first."""
+    sessions = sorted(load_sessions(now), key=lambda s: sort_key(s, now))
+    shared = {}
+    for s in sessions:
+        shared[s.get("project")] = shared.get(s.get("project"), 0) + 1
+    out = []
+    for s in sessions:
+        st = effective_state(s, now)
+        name = s.get("project") or "?"
+        if shared[name] > 1:
+            name += " (%s)" % (s.get("title") or s.get("session_id", "")[:8])
+        out.append((s.get("tmux_pane"), "%s %-40.40s  %-24.24s %9s  %s" % (
+            GLYPH[st], name, status_text(s, st), clock(s.get("since", now), now),
+            s.get("tmux_pane") or "-")))
+    return out
+
+
+def cmd_list():
+    for _, text in lines(time.time()):
+        print(text)
+    return 0
+
+
+def cmd_pick():
+    entries = lines(time.time())
+    if not entries:
+        print("No Claude sessions.", file=sys.stderr)
+        return 1
+    p = subprocess.run(["fzy", "-p", "Claude session > ", "-l", str(len(entries))],
+                       input="\n".join(t for _, t in entries) + "\n",
+                       stdout=subprocess.PIPE, text=True)
+    chosen = p.stdout.strip()
+    pane = chosen.rsplit(" ", 1)[-1] if chosen else None
+    if not pane:
+        return 1
+    if pane == "-":
+        print("That session isn't running in tmux.", file=sys.stderr)
+        return 1
+    switch_to(pane)
+    return 0
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else ""
+    if cmd == "hook":
+        try:
+            cmd_hook()
+        except BaseException:
+            pass
+        return 0
+    if cmd == "list":
+        return cmd_list()
+    if cmd == "pick":
+        return cmd_pick()
+    if cmd == "refresh":
+        push_tmux(time.time())
+        return 0
+    print(__doc__.strip(), file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
