@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""
+Render Markdown or plain text to a WAV file with Kokoro, structure included
+
+Usage:
+
+    kokoro-wav -o out.wav notes.md
+    kokoro-wav -m bm_george -s 1.1 -o out.wav farewell-address.txt
+    some-cmd | kokoro-wav -o out.wav
+
+Run it with the Python that has kokoro installed (kokoro-mp3 does this).
+
+Kokoro reads no markup, so structure becomes sound here: silence between
+blocks, headings read slower and preceded by a longer pause, list items and
+paragraphs each followed by their own pause, numbered items read with their
+number, blockquotes framed by "Quote" and "End quote". Links read as their
+text; code blocks, tables and images are announced and skipped.
+
+Input ending in .md or .markdown is Markdown; anything else is plain text,
+where blank lines separate paragraphs (or, with no blank lines at all, each
+line is a paragraph). -F overrides the guess. Stdin is plain text unless -F md.
+"""
+
+import argparse
+import re
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+RATE = 24000  # Kokoro's output sample rate
+
+
+@dataclass
+class Segment:
+    text: str
+    speed: float = 1.0  # multiplier on the base speed
+    before: float = 0.0  # seconds of silence wanted before
+    after: float = 0.0  # seconds of silence wanted after
+
+
+# Pauses in seconds, before scaling by -p.
+HEADING_BEFORE = {1: 1.6, 2: 1.2, 3: 0.9}
+HEADING_BEFORE_DEEP = 0.8
+HEADING_AFTER = 0.6
+PARAGRAPH_AFTER = 0.6
+ITEM_AFTER = 0.35
+LIST_AFTER = 0.6
+QUOTE_EDGE = 0.4
+SKIPPED_AFTER = 0.6
+
+TRIM_LEVEL = 0.01  # amplitude below which clip edges count as silence
+TRIM_MARGIN = 0.06  # seconds kept around the trimmed speech
+
+TERMINAL = tuple('.!?:;…')
+
+
+def end_sentence(text):
+    """Give a fragment (heading, list item) a falling close."""
+    text = text.rstrip()
+    if text and not text.endswith(TERMINAL) and not text.endswith(('"', '”', ')')):
+        text += '.'
+    return text
+
+
+def clean(text, english):
+    text = re.sub(r'\s+', ' ', text).strip()
+    if english:
+        # misaki reads [word](...) as pronunciation markup; keep literal
+        # brackets from triggering it.
+        text = text.replace('[', '(').replace(']', ')')
+    return text
+
+
+def inline_text(tok, english):
+    """Flatten a markdown-it inline token to speakable text."""
+    out = []
+    for child in tok.children or []:
+        t = child.type
+        if t in ('text', 'code_inline'):
+            out.append(child.content)
+        elif t in ('softbreak', 'hardbreak'):
+            out.append(' ')
+        elif t == 'image':
+            alt = ''.join(c.content for c in child.children or [])
+            if alt:
+                out.append(alt)
+        # em/strong/link/s open/close, html_inline: markup only, nothing to say
+    return clean(''.join(out), english)
+
+
+def from_markdown(source, english):
+    from markdown_it import MarkdownIt
+
+    md = MarkdownIt('commonmark').enable(['table', 'strikethrough'])
+    tokens = md.parse(source)
+    segs = []
+    lists = []  # stack of [ordered, next_number]
+    item_first_para = False
+    quote_depth = 0
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        t = tok.type
+        if t == 'heading_open':
+            level = int(tok.tag[1])
+            text = end_sentence(inline_text(tokens[i + 1], english))
+            if text:
+                segs.append(Segment(
+                    text, speed=None,  # filled in from -H
+                    before=HEADING_BEFORE.get(level, HEADING_BEFORE_DEEP),
+                    after=HEADING_AFTER))
+            i += 3
+            continue
+        if t == 'paragraph_open':
+            text = inline_text(tokens[i + 1], english)
+            if text:
+                if lists and item_first_para:
+                    ordered, n = lists[-1]
+                    if ordered:
+                        text = f'{n}. {text}'
+                        lists[-1][1] += 1
+                    text = end_sentence(text)
+                    after = ITEM_AFTER
+                elif lists:
+                    after = ITEM_AFTER
+                else:
+                    after = PARAGRAPH_AFTER
+                segs.append(Segment(text, after=after))
+            item_first_para = False
+            i += 3
+            continue
+        if t in ('bullet_list_open', 'ordered_list_open'):
+            start = int(tok.attrGet('start') or 1)
+            lists.append([t == 'ordered_list_open', start])
+        elif t in ('bullet_list_close', 'ordered_list_close'):
+            lists.pop()
+            if segs:
+                segs[-1].after = max(segs[-1].after,
+                                     LIST_AFTER if not lists else ITEM_AFTER)
+        elif t == 'list_item_open':
+            item_first_para = True
+        elif t == 'list_item_close':
+            item_first_para = False
+        elif t == 'blockquote_open':
+            if quote_depth == 0:
+                segs.append(Segment('Quote.', before=QUOTE_EDGE, after=0.25))
+            quote_depth += 1
+        elif t == 'blockquote_close':
+            quote_depth -= 1
+            if quote_depth == 0:
+                segs.append(Segment('End quote.', before=0.25,
+                                    after=PARAGRAPH_AFTER))
+        elif t in ('fence', 'code_block'):
+            segs.append(Segment('Code block omitted.', before=0.4,
+                                after=SKIPPED_AFTER))
+        elif t == 'table_open':
+            segs.append(Segment('Table omitted.', before=0.4,
+                                after=SKIPPED_AFTER))
+            while tokens[i].type != 'table_close':
+                i += 1
+        elif t == 'hr':
+            if segs:
+                segs[-1].after = max(segs[-1].after, 1.2)
+        # html_block and anything else: silent
+        i += 1
+    return segs
+
+
+def from_text(source, english):
+    if re.search(r'\n[ \t]*\n', source):
+        paras = re.split(r'\n[ \t]*\n', source)
+    else:
+        paras = source.splitlines()
+    return [Segment(t, after=PARAGRAPH_AFTER)
+            for t in (clean(p, english) for p in paras) if t]
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description='Render Markdown or text to WAV with Kokoro.')
+    ap.add_argument('input', nargs='?', type=Path,
+                    help='input file (default: stdin)')
+    ap.add_argument('-o', '--output', type=Path, required=True,
+                    help='output WAV file')
+    ap.add_argument('-m', '--voice', default='af_heart')
+    ap.add_argument('-l', '--lang', help="language code (default: the voice's "
+                    'first letter)')
+    ap.add_argument('-s', '--speed', type=float, default=1.0)
+    ap.add_argument('-H', '--heading-speed', type=float, default=0.88,
+                    help='heading speed as a fraction of -s (default: 0.88)')
+    ap.add_argument('-p', '--pause', type=float, default=1.0,
+                    help='scale every pause by this factor (default: 1.0)')
+    ap.add_argument('-F', '--format', choices=('md', 'text'),
+                    help='input format (default: from the file extension)')
+    ap.add_argument('-n', '--dry-run', action='store_true',
+                    help='print the segments instead of synthesizing')
+    args = ap.parse_args()
+
+    lang = args.lang or args.voice[0]
+    english = lang in 'ab'
+    if args.input:
+        source = args.input.read_text()
+        fmt = args.format or (
+            'md' if args.input.suffix.lower() in ('.md', '.markdown')
+            else 'text')
+    else:
+        source = sys.stdin.read()
+        fmt = args.format or 'text'
+
+    segs = (from_markdown if fmt == 'md' else from_text)(source, english)
+    for s in segs:
+        if s.speed is None:
+            s.speed = args.heading_speed
+        s.before *= args.pause
+        s.after *= args.pause
+
+    if args.dry_run:
+        for s in segs:
+            print(f'[{s.before:.2f}s | x{s.speed:.2f} | {s.after:.2f}s] '
+                  f'{s.text}')
+        return
+    if not segs:
+        sys.exit('kokoro-wav: nothing to say')
+
+    import wave
+    import numpy as np
+    from kokoro import KPipeline
+
+    if not args.voice.startswith(lang):
+        print(f'kokoro-wav: voice {args.voice} is not made for language '
+              f'{lang}', file=sys.stderr)
+    pipeline = KPipeline(lang_code=lang)
+
+    def silence(seconds):
+        return np.zeros(int(RATE * seconds), dtype=np.int16).tobytes()
+
+    with wave.open(str(args.output), 'wb') as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(RATE)
+        prev_after = None
+        for s in segs:
+            if prev_after is not None:
+                w.writeframes(silence(max(prev_after, s.before)))
+            # Kokoro pads each clip with its own silence; trim the segment's
+            # edges so the pauses above are the pauses heard.
+            clips = [r.audio.numpy() for r in pipeline(
+                s.text, voice=args.voice, speed=args.speed * s.speed,
+                split_pattern=None) if r.audio is not None]
+            if not clips:
+                continue
+            audio = np.concatenate(clips).clip(-1, 1)
+            loud = np.flatnonzero(np.abs(audio) > TRIM_LEVEL)
+            if loud.size:
+                margin = int(RATE * TRIM_MARGIN)
+                audio = audio[max(loud[0] - margin, 0):loud[-1] + margin]
+            w.writeframes((audio * 32767).astype(np.int16).tobytes())
+            prev_after = s.after
+
+
+if __name__ == '__main__':
+    main()

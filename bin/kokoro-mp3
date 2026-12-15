@@ -1,0 +1,101 @@
+#!/usr/bin/env sh
+# Text-to-speech to MP3 via kokoro and ffmpeg, Markdown structure included
+#
+# Usage:
+#
+#     kokoro-mp3 farewell-address.txt
+#     kokoro-mp3 -m bm_george -s 1.1 -o speech.mp3 farewell-address.txt
+#     kokoro-mp3 -H 0.8 -p 1.5 notes.md
+#     some-cmd | kokoro-mp3 -o speech.mp3
+#
+# Flag      | Description
+# --------- | -----------
+# -h        | Show this screen.
+# -m voice  | Kokoro voice (default: af_heart).
+# -l lang   | Kokoro language code (default: from the voice's first letter).
+# -s speed  | Speech speed (default: 1.0).
+# -H frac   | Heading speed as a fraction of -s (default: 0.88).
+# -p scale  | Scale every pause between blocks (default: 1.0).
+# -F fmt    | Input format, md or text (default: md for .md/.markdown).
+# -q qual   | LAME VBR quality, 0 (best) to 9 (smallest) (default: 5).
+# -o file   | Output file (default: input file name with .mp3 extension).
+# -f        | Overwrite an existing output file.
+# -x        | Trace execution.
+#
+# Reads stdin if no input file is given; -o is then required, and the input
+# is plain text unless -F md.
+#
+# Markdown is read for structure, not aloud: headings slower and set off by
+# pauses, paragraphs and list items separated by silence, numbered items read
+# with their number, blockquotes framed by "Quote" / "End quote". Code blocks
+# and tables are announced and skipped. In plain text, blank lines separate
+# paragraphs. The rendering is done by kokoro-wav, alongside this script.
+#
+# Set KOKORO to use a kokoro other than ~/var/venvs/kokoro/bin/kokoro; its
+# venv's python runs kokoro-wav.
+#
+# Runs offline (HF_HUB_OFFLINE=1) from the Hugging Face cache, so a voice
+# never used before isn't there yet. Fetch it, or refresh the model, with:
+#
+#     HF_HUB_OFFLINE=0 kokoro-mp3 -m bm_george farewell-address.txt
+
+kokoro=${KOKORO:-"$HOME/var/venvs/kokoro/bin/kokoro"}
+export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
+voice=af_heart
+speed=1.0
+quality=5
+
+while getopts hm:l:s:H:p:F:q:o:fx opt; do
+    case $opt in
+    h) awk 'NR == 1 {next} /^$/ {exit} {print substr($0, 3)}' "$0"; exit;;
+    m) voice=$OPTARG;;
+    l) lang=$OPTARG;;
+    s) speed=$OPTARG;;
+    H) hspeed=$OPTARG;;
+    p) pause=$OPTARG;;
+    F) format=$OPTARG;;
+    q) quality=$OPTARG;;
+    o) out=$OPTARG;;
+    f) force=1;;
+    x) set -x;;
+    *) exit 1;;
+    esac
+done
+shift $(( OPTIND - 1 ))
+
+in=$1
+
+if [ -z "$out" ]; then
+    if [ -z "$in" ]; then
+        printf 'kokoro-mp3: -o is required when reading stdin\n' 1>&2
+        exit 1
+    fi
+    out="${in%.*}.mp3"
+fi
+
+if [ -e "$out" ] && [ -z "$force" ]; then
+    printf 'kokoro-mp3: %s exists; use -f to overwrite\n' "$out" 1>&2
+    exit 1
+fi
+
+tmpdir=$(mktemp -d) || exit 1
+trap 'rm -rf "$tmpdir"' EXIT
+trap 'exit 130' INT TERM
+wav="$tmpdir/out.wav"
+
+python="$(dirname "$kokoro")/python"
+render="$(dirname "$0")/kokoro-wav"
+
+"$python" "$render" -m "$voice" ${lang:+-l "$lang"} -s "$speed" \
+    ${hspeed:+-H "$hspeed"} ${pause:+-p "$pause"} ${format:+-F "$format"} \
+    -o "$wav" ${in:+"$in"} 1>&2 || {
+    rc=$?
+    if [ "$HF_HUB_OFFLINE" = 1 ]; then
+        printf 'kokoro-mp3: ran offline; if voice %s was never downloaded,\n' "$voice" 1>&2
+        printf '  rerun with HF_HUB_OFFLINE=0 to fetch it\n' 1>&2
+    fi
+    exit "$rc"
+}
+
+ffmpeg -hide_banner -loglevel error -y -i "$wav" \
+    -codec:a libmp3lame -q:a "$quality" "$out"
