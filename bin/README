@@ -12,7 +12,7 @@ bootstrap-yt-dlp -- Bootstrap a yt-dlp install
 busywork -- Silly functions to make a terminal look busy like in a movie
 caffeine -- Prevent the screensaver from activating or the screen from sleeping
 chop -- Chop lines to available terminal width
-claude-status -- Track what each Claude Code session is doing; show it in tmux and jump to it
+claude-status -- Track what each Claude Code session is doing and show it in tmux
 click -- Use a fuzzy-finder to open URLs found in the scrollback buffer
 clip -- A wrapper around xclip to make using the clipboard faster
 cloc-git -- Temporarily clone a repository and run cloc on it
@@ -22,6 +22,7 @@ connected_ips.awk -- Output IP addresses and ports for machines connected to the
 control-master -- View and manage SSH ControlMaster socket connections in bulk
 count -- Count occurrences of the same line in a file
 countdown -- A simple countdown timer
+cresume -- Use a fuzzy-finder to resume a Claude Code session found in the scrollback buffer
 csv2table -- Output csv fields as a markdown table.
 ctags-to-quickfix -- Format the output from readtags to Vim's quickfix format
 cull-brew -- Remove any brew packages that are not on a whitelist
@@ -57,6 +58,7 @@ fnode -- Use a fuzzy-finder to select and install a NodeJS version
 ftimezone -- Fuzzy-find available timezones
 ftree -- Use a fuzzy-finder to traverse the file system and print a file name
 _fzy_cd -- Use a fuzzy-finder to complete child directories
+_fzy_claude -- Use a fuzzy-finder to complete Claude Code session IDs for the current dir
 _fzy_deno -- Use a fuzzy-finder for deno scripts
 _fzy_git -- Use a fuzzy-finder to complete Git refs
 _fzy_gpg -- Use a fuzzy-finder to select a GPG key
@@ -97,12 +99,14 @@ joinpdf -- Merges, or joins multiple PDF files into "joined.pdf"
 join-strings -- Join strings together with a delimiter
 jqflat -- Use jq to flatten a JSON structure for easy use with awk/grep/etc
 jqjsonl -- Output JSONL from an array- or object-of-objects
+kokoro-mp3 -- Text-to-speech to MP3 via kokoro and ffmpeg, Markdown structure included
+kokoro-wav -- Render Markdown or plain text to a WAV file with Kokoro, structure included
 linux-resize-window -- Select a window in X11 and resize it to given dimensions
 lndir.sh -- Create a shadow directory of symbolic links to another directory tree
 lorem -- Output paragraphs of lorem ipsum placeholder text
-lrls -- lrls - lr with GNU ls style output
 luksimg -- Wrappers around cryptsetup to create/mount/unmount encrypted images
 mailto-handler -- A mailto: handler for opening an arbitrary webmail link in Firefox
+match-claude-sessions -- Output all matched Claude Code resume commands (e.g., claude --resume <uuid>)
 match-emails -- Output all matched email addresses
 match-git-range -- Output all matched Git SHA ranges (e.g., 123456..654321)
 match-ips -- Output all matched IP addresses
@@ -126,7 +130,7 @@ pysmtp -- Start a echoing SMTP server
 queue -- A lightweight job queue using tail and xe
 replace-link -- Replace a symlink with a copy of the thing it points to
 requote -- Replace "fancy" quotes with ASCII quotes
-res -- Output an xrandr command for common configurations
+res -- Output a gdctl command for common display configurations.
 rgb2hex -- Convert 16-bit RGB values to hexadecimal
 rproxy -- A reverse proxy that pipes the HTTP response through a shell command
 rtimemachine -- Use rsync as a drop-in replacement for OSX Time Machine
