@@ -1,6 +1,7 @@
 apt-file
 build-essential
 cloc
+cmake
 datamash
 git
 graphviz

@@ -1,0 +1,43 @@
+#!/usr/bin/env sh
+# Build a self-contained whisper-cli into ~/bin, plus its base.en model
+#
+# Usage:
+#
+#     bootstrap-whisper-cli
+#     WHISPER_MODEL=small.en bootstrap-whisper-cli
+#
+# Clones whisper.cpp (shallow) into ~/var/repos/whisper.cpp unless a checkout
+# is already there, and builds whatever it has checked out; pull there first
+# to upgrade. The build is static (BUILD_SHARED_LIBS=OFF), so the binary
+# needs only libc, libstdc++ and libgomp and keeps working if the checkout
+# goes away. It is tuned to this CPU (GGML_NATIVE), so build it on each
+# machine rather than copying it. Needs cmake and a C++ compiler.
+#
+# The build goes in the checkout's build-static/, beside any build/ of yours.
+# The model goes in ~/.local/share/whisper/ggml-<model>.bin, fetched by
+# whisper.cpp's own download script when missing:
+#
+#     whisper-cli -m ~/.local/share/whisper/ggml-base.en.bin -osrt audio.mp3
+
+set -e
+
+src="${WHISPER_SRC:-$HOME/var/repos/whisper.cpp}"
+model="${WHISPER_MODEL:-base.en}"
+models="${XDG_DATA_HOME:-$HOME/.local/share}/whisper"
+
+if [ ! -d "$src" ]; then
+    git clone --depth 1 https://github.com/ggml-org/whisper.cpp.git "$src"
+fi
+
+cmake -S "$src" -B "$src/build-static" \
+    -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=ON \
+    -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_SERVER=OFF
+cmake --build "$src/build-static" --target whisper-cli -j "$(nproc)"
+
+mkdir -p "$HOME/bin"
+install -m755 "$src/build-static/bin/whisper-cli" "$HOME/bin/whisper-cli"
+
+if [ ! -e "$models/ggml-$model.bin" ]; then
+    mkdir -p "$models"
+    sh "$src/models/download-ggml-model.sh" "$model" "$models"
+fi

@@ -1,0 +1,113 @@
+#!/usr/bin/env sh
+# Bootstrap whisrs (system-audio recording and dictation) into ~/bin, no sudo
+#
+# Usage:
+#
+#     bootstrap-whisrs
+#     WHISRS_VERSION=v0.3.0 bootstrap-whisrs
+#
+# Installs the latest release (or WHISRS_VERSION) of whisrs, whisrsd and
+# whisrs-engine into ~/bin and their man pages into ~/share/man; rerun it to
+# upgrade. Downloads what the config in ~/.config/whisrs/config.toml expects,
+# each only when missing and each checked against a pinned sha256:
+#
+# - the Parakeet model local-transcribe uses for English, into
+#   ~/.local/share/whisrs/models/ (where `whisrs setup` would put it);
+# - the nemo-speech runtime and the Nemotron diarization model that
+#   nemotron-diarization.service serves, into ~/.local/share/nemo-speech/,
+#   plus its ~/.config/nemo-speech/diarization.yaml.
+#
+# Then enables and (re)starts both user services, whose units live in
+# ~/.config/systemd/user/.
+#
+# Not done here: the uinput udev rule, which dictation's typing needs. It
+# takes sudo, so bootstrap-debian installs it (from the tarball's
+# contrib/70-whisrs.rules).
+#
+# The model pins come from whisrs' src/config/catalog.rs and its
+# contrib/diarization-sidecars/nemotron/README.md (v0.3.0). If a whisrs
+# upgrade moves the Parakeet pin, the daemon log says "no local-transcribe
+# model at ..."; update the pin here or run `whisrs setup`.
+
+set -e
+
+bin="$HOME/bin"
+man="$HOME/share/man/man1"
+models="${XDG_DATA_HOME:-$HOME/.local/share}/whisrs/models"
+nemo="${XDG_DATA_HOME:-$HOME/.local/share}/nemo-speech"
+nemo_conf="${XDG_CONFIG_HOME:-$HOME/.config}/nemo-speech"
+
+parakeet_url='https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf/resolve/7e948f21b7bdbac698d3318db9d350f1096f3b6c/parakeet-unified-en-0.6b-Q8_0.gguf'
+parakeet_sha='4b50b6dd862bf6e346929aaf4f5eaacec003bfa3f56462d6c874b41ef2f38795'
+
+nemo_ver='0.2.0'
+nemo_url="https://github.com/NVIDIA/NeMo-Speech.cpp/releases/download/v$nemo_ver/nemo-speech-$nemo_ver-linux-x86_64-cpu.tar.gz"
+nemo_sha='f396057150f1b774935c7414fd32ebc04195a795a34120d78d8c9ecefa1b7507'
+diar_url='https://huggingface.co/nvidia/Nemotron-3-Diarization/resolve/f667ed73aee57d40cc39428eb768b4fd87a0a29e/Nemotron-3-Diarization.q8_0.gguf'
+diar_sha='08456d9e22cd9a323c0364d98375f3746d6e68507ebb705cd46438c534c7a3a1'
+
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+trap 'exit 130' INT TERM
+
+# fetch url sha256 dest: download to dest unless it exists, verified.
+fetch() {
+    [ -e "$3" ] && return 0
+    printf 'Downloading %s\n' "${3##*/}" 1>&2
+    mkdir -p "${3%/*}"
+    curl -fL --progress-bar -o "$3.part" "$1"
+    printf '%s  %s\n' "$2" "$3.part" | sha256sum --check --quiet
+    mv "$3.part" "$3"
+}
+
+# The restart at the end would cut a recording short.
+state=$(whisrs recording status 2>/dev/null || true)
+case $state in
+    ''|Idle*) ;;
+    *) printf 'bootstrap-whisrs: recording busy (%s); try again after\n' \
+        "$state" 1>&2
+       exit 1;;
+esac
+
+# whisrs itself.
+tag="${WHISRS_VERSION:-$(curl -sSL -o /dev/null -w '%{url_effective}' \
+    https://github.com/y0sif/whisrs/releases/latest | sed 's|.*/tag/||')}"
+case $tag in
+    v*) ;;
+    *) printf 'bootstrap-whisrs: could not resolve the release tag\n' 1>&2
+       exit 1;;
+esac
+printf 'Installing whisrs %s\n' "$tag" 1>&2
+curl -fL --progress-bar -o "$tmpdir/whisrs.tar.gz" \
+    "https://github.com/y0sif/whisrs/releases/download/$tag/whisrs-linux-x86_64.tar.gz"
+tar xzf "$tmpdir/whisrs.tar.gz" -C "$tmpdir"
+mkdir -p "$bin" "$man"
+for exe in whisrs whisrsd whisrs-engine; do
+    install -m755 "$tmpdir/$exe" "$bin/$exe"
+done
+install -m644 "$tmpdir/contrib/whisrs.1" "$tmpdir/contrib/whisrsd.1" "$man/"
+
+# Models and the diarization sidecar.
+fetch "$parakeet_url" "$parakeet_sha" "$models/parakeet-unified-en-0.6b-Q8_0.gguf"
+
+if [ ! -x "$nemo/nemo-speech-$nemo_ver-linux-x86_64-cpu/bin/nemo-speech" ]; then
+    fetch "$nemo_url" "$nemo_sha" "$tmpdir/nemo-speech.tar.gz"
+    mkdir -p "$nemo"
+    tar xzf "$tmpdir/nemo-speech.tar.gz" -C "$nemo"
+fi
+fetch "$diar_url" "$diar_sha" "$nemo/Nemotron-3-Diarization.q8_0.gguf"
+
+if [ ! -e "$nemo_conf/diarization.yaml" ]; then
+    mkdir -p "$nemo_conf"
+    cat > "$nemo_conf/diarization.yaml" <<EOF
+diar:
+  model_path: $nemo/Nemotron-3-Diarization.q8_0.gguf
+  # Same accuracy as the default preset, far faster on a CPU.
+  preset: v3-offline
+EOF
+fi
+
+# Services: restart, so an upgrade takes effect.
+systemctl --user daemon-reload
+systemctl --user enable nemotron-diarization.service whisrs.service
+systemctl --user restart nemotron-diarization.service whisrs.service

@@ -1,0 +1,27 @@
+# whisrs: offline recording (and dictation) through Parakeet. Installed and
+# upgraded by ~/bin/bootstrap-whisrs, which also fetches the model.
+# Every key: https://github.com/y0sif/whisrs/blob/main/docs/config-reference.md
+
+[general]
+# The default, groq, sends audio to the cloud.
+# Parakeet via whisrs-engine; language = "en" picks parakeet-unified-en from
+# ~/.local/share/whisrs/models/.
+backend = "local-transcribe"
+language = "en"
+# 0 = no auto-stop on silence; dictation ends on the second keypress.
+silence_timeout_ms = 0
+# No desktop popups, errors included; the tray icon shows status.
+# Errors: journalctl --user -u whisrs
+notify = false
+
+[recording]
+dir = "~/Documents/Recordings"
+# Local speaker separation: nemotron-diarization.service (user unit).
+diarization_url = "http://127.0.0.1:8771/v1/audio/diarizations"
+# Pinned so a later change to [general] backend can't send recordings out.
+backend = "local-transcribe"
+# Days to keep the audio once transcribed (-1 = forever). Transcripts stay.
+audio_retention_days = 7
+# Both send transcript text to the [llm] endpoint.
+summary = false
+name_speakers = false

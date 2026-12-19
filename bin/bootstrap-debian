@@ -18,6 +18,16 @@ cat $HOME/opt/packages-debian $HOME/opt/packages-debian-desktop \
 sudo apt remove -y gstreamer1.0-packagekit packagekit-tools packagekit gnome-software
 sudo rm -rf /var/cache/PackageKit
 
+# Let the desktop user write to /dev/uinput, which whisrs dictation types
+# through. From whisrs' contrib/70-whisrs.rules; steam-devices grants the same
+# access, and the two coexist.
+sudo tee /etc/udev/rules.d/70-whisrs.rules >/dev/null <<'EOF'
+KERNEL=="uinput", SUBSYSTEM=="misc", MODE="0660", GROUP="input", TAG+="uaccess", OPTIONS+="static_node=uinput"
+KERNEL=="uinput", SUBSYSTEM=="misc", TEST=="/usr/bin/setfacl", RUN+="/usr/bin/setfacl -m g:input:rw /dev/$name"
+EOF
+sudo udevadm control --reload
+sudo udevadm trigger --name-match=uinput
+
 # Manually update xrdb settings since Wayland is default now.
 xrdb -merge $HOME/.Xresources
 

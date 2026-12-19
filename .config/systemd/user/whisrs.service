@@ -1,0 +1,15 @@
+[Unit]
+Description=whisrs dictation daemon
+Documentation=https://github.com/y0sif/whisrs
+# Tied to the desktop session: it needs WAYLAND_DISPLAY and the audio server.
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/bin/whisrsd
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target
