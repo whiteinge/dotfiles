@@ -2,7 +2,7 @@
 # Wrappers around cryptsetup to create/mount/unmount encrypted images
 #
 # Usage:
-#   create foo.img 100
+#   create foo.img 100 [fstype]
 #   mount foo.img /path/to/mount
 #   mount -o foo.img /path/to/mount
 #   unmount foo.img /path/to/mount
@@ -17,14 +17,34 @@ while getopts hx opt; do
 done
 shift $(( OPTIND - 1 ))
 
+err() {
+    printf '%s\n' "$*" >&2
+}
+
+# Succeed if the open mapping called $2 is backed by the image $1.
+is_backed_by() {
+    local target="$(readlink -f "$1")"
+
+    [ -n "$target" ] && sudo cryptsetup status "$2" \
+        | sed -n 's/^ *\(loop\|device\): *//p' \
+        | grep -Fxq -e "$target"
+}
+
+# Sets $opened if this call did the opening (vs. finding it already open).
 open() {
     local img="${1:?Missing image path.}"
     local name="${2:?Missing name.}"
 
-    if [ ! -e "/dev/mapper/${name}" ]; then
-        printf 'Opening image.\n'
-        sudo cryptsetup luksOpen "$img" "$name"
+    opened=''
+    if [ -e "/dev/mapper/${name}" ]; then
+        is_backed_by "$img" "$name" && return
+        err "/dev/mapper/${name} is already in use by something else."
+        return 1
     fi
+
+    printf 'Opening image.\n'
+    sudo cryptsetup luksOpen "$img" "$name" || return
+    opened=1
 }
 
 close() {
@@ -35,9 +55,10 @@ close() {
 }
 
 mount() {
+    local ro=''
     while getopts o opt; do
         case $opt in
-        o) ro=1;;
+        o) ro=ro ;;
         esac
     done
     shift $(( OPTIND - 1 ))
@@ -50,8 +71,18 @@ mount() {
         mkdir -p "$mount_path"
     fi
 
-    open "$img" "$name"
-    sudo mount -o "${ro:+ro,}uid=${UID}" "/dev/mapper/${name}" "$mount_path"
+    open "$img" "$name" || return
+
+    # Only filesystems without Unix ownership accept the uid option.
+    local opts="${ro:-rw}"
+    case "$(sudo blkid -o value -s TYPE "/dev/mapper/${name}")" in
+    vfat|exfat|ntfs) opts="${opts},uid=$(id -u)" ;;
+    esac
+
+    if ! sudo mount -o "$opts" "/dev/mapper/${name}" "$mount_path"; then
+        [ -n "$opened" ] && close "$img"
+        return 1
+    fi
 }
 
 unmount() {
@@ -59,7 +90,7 @@ unmount() {
     local name="$(basename "$img")"
     local mount_path="${2:?Missing path to mount image.}"
 
-    sudo umount "$mount_path"
+    sudo umount "$mount_path" || return
     close "$img"
 }
 
@@ -69,21 +100,44 @@ create() {
     local fstype="${3:-msdos}"
     local name="$(basename "$img")"
 
+    if [ -e "$img" ]; then
+        err "${img} already exists."
+        return 1
+    fi
+    if [ -e "/dev/mapper/${name}" ]; then
+        err "/dev/mapper/${name} is already in use."
+        return 1
+    fi
+
+    # Until it's formatted the image is only zeros, so remove it on failure.
     printf 'Creating image file.\n'
-    dd if=/dev/zero of="$img" bs=1MB count="$size"
+    dd if=/dev/zero of="$img" bs=1MB count="$size" \
+        || { rm -f -- "$img"; return 1; }
     printf 'Formatting new image.\n'
-    cryptsetup -vy luksFormat "$img" || exit 1
-    open "$img" "$name" || exit 1
-    sudo "mkfs.${fstype}" "/dev/mapper/${name}"
-    close "$img"
+    cryptsetup -vy luksFormat "$img" || { rm -f -- "$img"; return 1; }
+    open "$img" "$name" || return
+
+    local rc=0
+    sudo "mkfs.${fstype}" "/dev/mapper/${name}" || rc=$?
+    close "$img" || rc=$?
+    return "$rc"
 }
 
 check() {
     local img="${1:?Missing image path.}"
     local name="$(basename "$img")"
 
-    open "$img" "$name"
-    sudo fsck "/dev/mapper/${name}"
+    open "$img" "$name" || return
+
+    if findmnt -n -S "/dev/mapper/${name}" >/dev/null; then
+        err "${img} is mounted; unmount it first."
+        return 1
+    fi
+
+    local rc=0
+    sudo fsck "/dev/mapper/${name}" || rc=$?
+    [ -n "$opened" ] && close "$img"
+    return "$rc"
 }
 
 _main () {
