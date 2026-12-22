@@ -112,9 +112,12 @@
       }
     ]
   },
+  "enabledPlugins": {
+    "cc-plugin-plan@builtin": false
+  },
   "viewMode": "focus",
   "tui": "fullscreen",
   "editorMode": "vim",
-  "agentPushNotifEnabled": true,
-  "switchModelsOnFlag": false
+  "switchModelsOnFlag": false,
+  "agentPushNotifEnabled": true
 }
